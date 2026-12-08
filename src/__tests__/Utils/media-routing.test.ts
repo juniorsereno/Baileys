@@ -1,5 +1,5 @@
 import { jest } from '@jest/globals'
-import { createCipheriv } from 'crypto'
+import { createCipheriv, createHmac } from 'crypto'
 import { deflateSync } from 'zlib'
 import { proto } from '../../../WAProto/index.js'
 import { downloadExternalPatch, extractSyncdPatches } from '../../Utils/chat-utils'
@@ -8,9 +8,12 @@ import { downloadContentFromMessage, getMediaKeys } from '../../Utils/messages-m
 
 const mediaKey = Buffer.alloc(32, 7)
 async function serve(plaintext: Uint8Array, type: Parameters<typeof getMediaKeys>[1]) {
-	const { cipherKey, iv } = await getMediaKeys(mediaKey, type)
+	const { cipherKey, iv, macKey } = await getMediaKeys(mediaKey, type)
+	if (!macKey) throw new Error('Media fixture has no MAC key')
 	const cipher = createCipheriv('aes-256-cbc', cipherKey, iv)
-	const body = Buffer.concat([cipher.update(plaintext), cipher.final(), Buffer.alloc(10)])
+	const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()])
+	const mac = createHmac('sha256', macKey).update(iv).update(ciphertext).digest().subarray(0, 10)
+	const body = Buffer.concat([ciphertext, mac])
 	return jest.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(body))
 }
 
@@ -70,12 +73,12 @@ test('external patches use the assigned host and decode mutations', async () => 
 
 test('standalone media utilities retain URL-host fallback and explicit overrides', async () => {
 	const fetchMock = await serve(Buffer.from('synthetic media'), 'image')
-	const media = { mediaKey, directPath: '/image', url: 'https://original.example/image' }
+	const media = { mediaKey, directPath: '/image', url: 'https://original.whatsapp.net/image' }
 	const stream = await downloadContentFromMessage(media, 'image')
 	const chunks: Buffer[] = []
 	for await (const chunk of stream) chunks.push(chunk)
 	expect(Buffer.concat(chunks).toString()).toBe('synthetic media')
-	expect(fetchMock.mock.calls[0]?.[0]).toBe('https://original.example/image')
+	expect(fetchMock.mock.calls[0]?.[0]).toBe('https://original.whatsapp.net/image')
 	const overridden = await downloadContentFromMessage(media, 'image', { host: 'override.example' })
 	for await (const chunk of overridden) expect(chunk.length).toBeGreaterThan(0)
 	expect(fetchMock.mock.calls[1]?.[0]).toBe('https://override.example/image')
