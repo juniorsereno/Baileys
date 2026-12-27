@@ -776,6 +776,14 @@ export const makeSocket = (config: SocketConfig) => {
 			}
 		}
 
+		// Already acknowledged events cannot be recovered on a reconnect.
+		didStartBuffer = false
+		try {
+			ev.flush()
+		} catch (err) {
+			logger.error({ err }, 'error in releasing buffered events')
+		}
+
 		ev.emit('connection.update', {
 			connection: 'close',
 			lastDisconnect: {
@@ -1265,6 +1273,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 		logger.info(`handled ${offlineNotifs} offline messages/notifications`)
 		if (didStartBuffer) {
+			didStartBuffer = false
 			ev.flush()
 			logger.trace('flushed events for initial buffer')
 		}

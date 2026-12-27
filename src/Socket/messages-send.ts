@@ -1,5 +1,6 @@
 import NodeCache from '@cacheable/node-cache'
 import { Boom, isBoom } from '@hapi/boom'
+import { LRUCache } from 'lru-cache'
 import { proto } from '../../WAProto/index.js'
 import { DEFAULT_CACHE_TTLS, WA_DEFAULT_EPHEMERAL } from '../Defaults'
 import type {
@@ -76,7 +77,7 @@ class DeviceSessionQueryRejected extends Error {
 	}
 }
 
-export const makeMessagesSocket = (config: SocketConfig) => {
+export const makeMessagesSocket = (config: SocketConfig, sentMessageRecipients?: LRUCache<string, Set<string>>) => {
 	const {
 		logger,
 		linkPreviewImageThumbnailWidth,
@@ -87,6 +88,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		enableRecentMessageCache,
 		maxMsgRetryCount
 	} = config
+	/** the last recipients of each chat, so messages to the same people share one set */
+	const lastRecipients = new LRUCache<string, Set<string>>({ max: 256 })
 	const sock = makeNewsletterSocket(config)
 	const {
 		ev,
@@ -618,6 +621,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 		const participants: BinaryNode[] = []
 		const destinationJid = !isStatus ? finalJid : statusJid
+		let recipientUsersForRetry: Set<string> | undefined
 		const binaryNodeContent: BinaryNode[] = []
 		const devices: DeviceWithJid[] = []
 		let reportingMessage: proto.IMessage | undefined
@@ -727,6 +731,16 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 				const additionalDevices = await getUSyncDevices(participantsList, !!useUserDevicesCache, false)
 				devices.push(...additionalDevices)
+				if (!participant && sentMessageRecipients) {
+					const users = new Set(participantsList.map(jidNormalizedUser))
+					for (const p of groupData?.participants ?? []) {
+						if (p.lid) users.add(jidNormalizedUser(p.lid))
+						if (p.phoneNumber) users.add(jidNormalizedUser(p.phoneNumber))
+					}
+
+					for (const device of additionalDevices) users.add(jidNormalizedUser(device.jid))
+					recipientUsersForRetry = users
+				}
 
 				if (isGroup) {
 					additionalAttributes = {
@@ -979,7 +993,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			// ensure the message is only sent to that person
 			// if a retry receipt is sent to everyone -- it'll fail decryption for everyone else who received the msg
 			if (participant) {
-				if (isJidGroup(destinationJid)) {
+				if (isGroupOrStatus) {
 					stanza.attrs.to = destinationJid
 					stanza.attrs.participant = participant.jid
 				} else if (areJidsSameUser(participant.jid, meId)) {
@@ -1117,6 +1131,15 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 							inFlightTcTokenIssuance.delete(tcTokenJid)
 						})
 				}
+			}
+
+			if (sentMessageRecipients && !participant && recipientUsersForRetry) {
+				const users = recipientUsersForRetry
+				const last = lastRecipients.get(destinationJid)
+				const isSame = last?.size === users.size && [...users].every(user => last.has(user))
+				const shared = isSame ? last : users
+				lastRecipients.set(destinationJid, shared)
+				sentMessageRecipients.set(`${destinationJid}\u0000${msgId}`, shared)
 			}
 
 			// Add message to retry cache if enabled
