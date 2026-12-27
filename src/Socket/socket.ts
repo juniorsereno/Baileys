@@ -67,6 +67,7 @@ import { BinaryInfo } from '../WAM/BinaryInfo.js'
 import { USyncQuery, USyncUser } from '../WAUSync/'
 import { WebSocketClient } from './Client'
 import { executeWMexQuery } from './mex.js'
+import { hasPausedSince, watchPauses } from './pause-watch'
 
 /**
  * Connects to WA servers and performs:
@@ -177,7 +178,8 @@ export const makeSocket = (config: SocketConfig) => {
 	 * @param msgId the message tag to await
 	 * @param timeoutMs timeout after which the promise will reject
 	 */
-	const waitForMessage = async <T>(msgId: string, timeoutMs = defaultQueryTimeoutMs) => {
+	const waitForMessageInternal = async <T>(msgId: string, timeoutMs = defaultQueryTimeoutMs, signal?: AbortSignal) => {
+		let cancel: (() => void) | undefined
 		let onRecv: ((data: T) => void) | undefined
 		let onErr: ((err: Error) => void) | undefined
 		try {
@@ -195,22 +197,25 @@ export const makeSocket = (config: SocketConfig) => {
 					)
 				}
 
+				cancel = () => reject(new Boom('Query Cancelled'))
+				signal?.addEventListener('abort', cancel, { once: true })
 				ws.on(`TAG:${msgId}`, onRecv)
 				ws.on('close', onErr)
 				ws.on('error', onErr)
 
-				return () => reject(new Boom('Query Cancelled'))
+				return cancel
 			})
 			return result
 		} catch (error) {
 			// Catch timeout and return undefined instead of throwing
-			if (error instanceof Boom && error.output?.statusCode === DisconnectReason.timedOut) {
+			if (!signal && error instanceof Boom && error.output?.statusCode === DisconnectReason.timedOut) {
 				logger?.warn?.({ msgId }, 'timed out waiting for message')
 				return undefined
 			}
 
 			throw error
 		} finally {
+			if (cancel) signal?.removeEventListener('abort', cancel)
 			if (onRecv) ws.off(`TAG:${msgId}`, onRecv)
 			if (onErr) {
 				ws.off('close', onErr)
@@ -218,6 +223,9 @@ export const makeSocket = (config: SocketConfig) => {
 			}
 		}
 	}
+
+	const waitForMessage = <T>(msgId: string, timeoutMs = defaultQueryTimeoutMs) =>
+		waitForMessageInternal<T>(msgId, timeoutMs)
 
 	/** send a query, and wait for its response. auto-generates message ID if not provided */
 	const query = async (node: BinaryNode, timeoutMs?: number) => {
@@ -436,6 +444,11 @@ export const makeSocket = (config: SocketConfig) => {
 	let lastDateRecv: Date
 	let epoch = 1
 	let keepAliveReq: NodeJS.Timeout
+	let keepAliveGeneration = 0
+	let arrivals = 0
+	let stopWatchingPauses: (() => void) | undefined
+	const SILENT_SECONDS_AFTER_PAUSE = 10
+	const pendingPings = new Set<AbortController>()
 	let qrTimer: NodeJS.Timeout
 	let renderCurrentPairingQR: (() => void) | undefined
 	let closed = false
@@ -520,7 +533,7 @@ export const makeSocket = (config: SocketConfig) => {
 			}).finish()
 		)
 		await noise.finishInit()
-		startKeepAliveRequest()
+		if (!closed) startKeepAliveRequest()
 	}
 
 	const getAvailablePreKeysOnServer = async () => {
@@ -721,6 +734,7 @@ export const makeSocket = (config: SocketConfig) => {
 	}
 
 	const onMessageReceived = async (data: Buffer) => {
+		arrivals++
 		try {
 			await noise.decodeFrame(data, frame => {
 				// A listener that throws on one malformed stanza must not take down the process
@@ -751,7 +765,7 @@ export const makeSocket = (config: SocketConfig) => {
 		mediaConn = undefined
 		logger.info({ trace: error?.stack }, error ? 'connection errored' : 'connection closed')
 
-		clearInterval(keepAliveReq)
+		stopKeepAlive()
 		clearTimeout(qrTimer)
 		renderCurrentPairingQR = undefined
 		stopOfflineCatchUp()
@@ -819,8 +833,82 @@ export const makeSocket = (config: SocketConfig) => {
 		})
 	}
 
-	const startKeepAliveRequest = () =>
-		(keepAliveReq = setInterval(() => {
+	const stopKeepAlive = () => {
+		keepAliveGeneration += 1
+		clearInterval(keepAliveReq)
+		for (const pending of pendingPings) pending.abort()
+		pendingPings.clear()
+		stopWatchingPauses?.()
+		stopWatchingPauses = undefined
+	}
+
+	const endLostConnection = () =>
+		void end(new Boom('Connection was lost', { statusCode: DisconnectReason.connectionLost }))
+
+	/** Any reply shows the connection works, even an error one, so this doesn't use query() */
+	const sendPing = (timeoutMs: number, controller = new AbortController()) => {
+		const id = generateMessageTag()
+		pendingPings.add(controller)
+		const answer = waitForMessageInternal(id, timeoutMs, controller.signal).finally(() =>
+			pendingPings.delete(controller)
+		)
+		const send = async () =>
+			sendNode({
+				tag: 'iq',
+				attrs: { id, to: S_WHATSAPP_NET, type: 'get', xmlns: 'w:p' },
+				content: [{ tag: 'ping', attrs: {} }]
+			})
+		return { answer, written: send() }
+	}
+
+	const isTimeout = (err: unknown) => err instanceof Boom && err.output.statusCode === DisconnectReason.timedOut
+
+	/**
+	 * Timers run before what arrived in a pause is read, so a connection can look lost after one although it works. This
+	 * reads that first, and then ends the connection only if the server doesn't react to a new ping
+	 */
+	const checkAfterPause = () => {
+		clearInterval(keepAliveReq)
+		const generation = ++keepAliveGeneration
+		const isCurrent = () => generation === keepAliveGeneration && !closed
+		// all sockets of a process can get here at once
+		keepAliveReq = setTimeout(() => {
+			const arrivalsBefore = arrivals
+			let seconds = 0
+			const isLost = () => {
+				const isSilent = arrivals === arrivalsBefore
+				return seconds >= SILENT_SECONDS_AFTER_PAUSE + (isSilent ? 0 : keepAliveIntervalMs / 1_000)
+			}
+
+			// counts runs, not time: a further pause is one run however long it is
+			keepAliveReq = setInterval(() => {
+				seconds++
+				if (!isLost()) return
+				// what arrived since the last run is read before this decides
+				setImmediate(() =>
+					setTimeout(() => {
+						if (isCurrent() && isLost()) endLostConnection()
+					}, 1)
+				)
+			}, 1_000)
+			const { answer, written } = sendPing(0)
+			answer.then(
+				() => {
+					if (isCurrent()) startKeepAliveRequest()
+				},
+				() => {}
+			)
+			written.catch(err => {
+				if (!isTimeout(err) && isCurrent()) endLostConnection()
+			})
+		}, Math.random() * 1_000)
+	}
+
+	const startKeepAliveRequest = () => {
+		clearInterval(keepAliveReq)
+		const generation = ++keepAliveGeneration
+		stopWatchingPauses ??= watchPauses()
+		keepAliveReq = setInterval(() => {
 			if (!lastDateRecv) {
 				lastDateRecv = new Date()
 			}
@@ -831,25 +919,26 @@ export const makeSocket = (config: SocketConfig) => {
 				it could be that the network is down
 			*/
 			if (diff > keepAliveIntervalMs + 5000) {
-				void end(new Boom('Connection was lost', { statusCode: DisconnectReason.connectionLost }))
+				if (hasPausedSince(lastDateRecv.getTime())) checkAfterPause()
+				else endLostConnection()
 			} else if (ws.isOpen) {
 				// if its all good, send a keep alive request
-				query({
-					tag: 'iq',
-					attrs: {
-						id: generateMessageTag(),
-						to: S_WHATSAPP_NET,
-						type: 'get',
-						xmlns: 'w:p'
-					},
-					content: [{ tag: 'ping', attrs: {} }]
-				}).catch(err => {
+				const sentAt = Date.now()
+				const controller = new AbortController()
+				const { answer, written } = sendPing(keepAliveIntervalMs + 5000, controller)
+				Promise.all([answer, written]).catch(err => {
+					controller.abort()
+					if (generation !== keepAliveGeneration || closed) return
+					if (isTimeout(err) && hasPausedSince(sentAt)) return checkAfterPause()
 					logger.error({ trace: err.stack }, 'error in sending keep alive')
+					endLostConnection()
 				})
 			} else {
 				logger.warn('keep alive called when WS not open')
 			}
-		}, keepAliveIntervalMs))
+		}, keepAliveIntervalMs)
+	}
+
 	/** i have no idea why this exists. pls enlighten me */
 	const sendPassiveIq = (tag: 'passive' | 'active') =>
 		query({
@@ -1018,6 +1107,24 @@ export const makeSocket = (config: SocketConfig) => {
 		'CB:xmlstreamend',
 		() => void end(new Boom('Connection Terminated by Server', { statusCode: DisconnectReason.connectionClosed }))
 	)
+	// Answer server-initiated pings (WAWebHandleStanzaCommon / WASmaxPingsServerPingRPC).
+	// Unanswered server pings cause <stream:error><ping/></stream:error> kicks.
+	ws.on('CB:iq,xmlns:urn:xmpp:ping', async (stanza: BinaryNode) => {
+		if (stanza.attrs.type !== 'get') {
+			return
+		}
+
+		await sendNode({
+			tag: 'iq',
+			attrs: {
+				to: stanza.attrs.from || S_WHATSAPP_NET,
+				type: 'result',
+				id: stanza.attrs.id || generateMessageTag()
+			}
+		}).catch(err => {
+			logger.warn({ err, id: stanza.attrs.id }, 'failed to reply to server ping')
+		})
+	})
 	// QR gen
 	ws.on('CB:iq,type:set,pair-device', async (stanza: BinaryNode) => {
 		const iq: BinaryNode = {
