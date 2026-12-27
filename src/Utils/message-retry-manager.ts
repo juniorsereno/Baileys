@@ -1,5 +1,6 @@
 import { LRUCache } from 'lru-cache'
 import type { proto } from '../../WAProto/index.js'
+import { isJidGroup } from '../WABinary'
 import type { ILogger } from './logger'
 
 /** Number of sent messages to cache in memory for handling retry receipts */
@@ -240,12 +241,18 @@ export class MessageRetryManager {
 	/**
 	 * Mark retry as successful
 	 */
-	markRetrySuccess(messageId: string): void {
+	markRetrySuccess(messageId: string, destination?: string): void {
 		this.statistics.successfulRetries++
 		// Clean up retry counter for successful message
 		this.retryCounters.delete(messageId)
 		this.cancelPendingPhoneRequest(messageId)
-		this.removeRecentMessage(messageId)
+		// Other devices in a group can request the same message independently.
+		if (destination === undefined) this.removeRecentMessage(messageId)
+		else if (!isJidGroup(destination)) {
+			const key = this.keyToString({ to: destination, id: messageId })
+			this.recentMessagesMap.delete(key)
+			if (this.messageKeyIndex.get(messageId) === key) this.messageKeyIndex.delete(messageId)
+		}
 	}
 
 	/**
